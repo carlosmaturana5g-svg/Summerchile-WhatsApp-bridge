@@ -14,6 +14,7 @@ import pino from 'pino';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
@@ -323,12 +324,101 @@ function startHealthServer() {
       res.end(req.method === 'HEAD' ? undefined : body);
       return;
     }
+    if (req.method === 'POST' && url === '/send') {
+      handleSendRequest(req, res).catch((err) => {
+        log('[send] endpoint error:', err?.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'send_failed' });
+        else res.end();
+      });
+      return;
+    }
     res.writeHead(404, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ ok: false }));
   });
   server.on('error', (err) => log('health server error:', err?.message || err));
   server.listen(PORT, '0.0.0.0', () => log('health server listening on 0.0.0.0:' + PORT));
   return server;
+}
+
+// ---------- authenticated manual send (POST /send) ----------
+function sendJson(res, status, obj) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+function readRequestBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('body_too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function secretMatches(provided) {
+  if (!STATE_SYNC_SECRET || typeof provided !== 'string' || !provided) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(STATE_SYNC_SECRET);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Sessions are keyed by phone (senderKey) when known, otherwise by the chat jid (often @lid).
+function findExistingSession(jid) {
+  if (sessions[jid] && typeof sessions[jid] === 'object') return sessions[jid];
+  const wanted = new Set(idVariants(jid));
+  for (const [key, sess] of Object.entries(sessions)) {
+    if (!sess || typeof sess !== 'object') continue;
+    const variants = [...idVariants(key), ...idVariants(sess.jid), ...idVariants(sess.phone)];
+    if (variants.some((v) => wanted.has(v))) return sess;
+  }
+  return null;
+}
+
+async function handleSendRequest(req, res) {
+  const header = req.headers['x-wa-sync-secret'];
+  const provided = Array.isArray(header) ? header[0] : header;
+  if (!secretMatches(provided)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+
+  let body;
+  try {
+    body = JSON.parse(await readRequestBody(req));
+  } catch {
+    return sendJson(res, 400, { ok: false, error: 'invalid_json' });
+  }
+  const jid = typeof body?.jid === 'string' ? body.jid.trim() : '';
+  const text = typeof body?.text === 'string' ? body.text : '';
+  if (!jid || !text.trim()) return sendJson(res, 400, { ok: false, error: 'jid_and_text_required' });
+  if (!isDirectJid(jid)) return sendJson(res, 400, { ok: false, error: 'invalid_jid' });
+
+  const sock = currentSock;
+  if (!sock || !linkOpen) return sendJson(res, 503, { ok: false, error: 'not_connected' });
+
+  let sent;
+  try {
+    // Same path as bot replies: registers the id in sentByBotIds (no human-takeover pause)
+    // and schedules the outbound state sync (Signal ratchet) to Cloudflare KV.
+    sent = await sendBotMessage(sock, jid, { text, linkPreview: null });
+  } catch (err) {
+    log('[send] manual send failed to ' + jid + ':', err?.message || err);
+    return sendJson(res, 502, { ok: false, error: 'send_failed' });
+  }
+  const session = findExistingSession(jid);
+  if (session) {
+    pushHistory(session, 'assistant', text);
+    saveSessions();
+  }
+  log('[send] manual message sent to ' + jid + ' id=' + (sent?.key?.id || '?') + (session ? ' (history updated)' : ' (no session in memory)'));
+  return sendJson(res, 200, { ok: true, id: sent?.key?.id || null });
 }
 
 // ---------- persistence ----------
