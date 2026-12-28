@@ -346,14 +346,24 @@ export async function askWhatsAppConcierge({ phone, text, id }) {
   if (id) form.set('MessageSid', id);
   const res = await fetch(`${SITE}/api/whatsapp/webhook`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': UA },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': UA, accept: 'application/json' },
     body: form.toString(),
     signal: AbortSignal.timeout(45000),
   });
   const xml = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status} from webhook: ${xml.slice(0, 200)}`);
+  const trimmed = xml.trim();
+  if (trimmed.startsWith('{')) {
+    let data = {};
+    try { data = JSON.parse(trimmed); } catch { data = {}; }
+    const images = (Array.isArray(data.images) ? data.images : [])
+      .filter((img) => img && typeof img.url === 'string' && /^https:\/\//i.test(img.url))
+      .slice(0, 4)
+      .map((img) => ({ url: img.url, caption: img.caption ? String(img.caption) : undefined }));
+    return { reply: String(data.reply || '').trim(), images };
+  }
   const m = xml.match(/<Message>([\s\S]*?)<\/Message>/);
-  return m ? decodeXml(m[1]).trim() : '';
+  return { reply: m ? decodeXml(m[1]).trim() : '', images: [] };
 }
 
 /** Ask the website concierge (/api/assistant). Body: { message, locale, history:[{role,content}] } -> { locale, reply, cards } */
@@ -375,10 +385,36 @@ export async function askAssistant({ message, history = [], locale = 'es' }) {
   return { reply, locale: data.locale || locale, cards: data.cards || [] };
 }
 
+
+// WA-PHOTO-SEND: send up to 4 property photos returned by the concierge, after the text reply.
+async function sendPropertyPhotos(sock, jid, images, senderKey) {
+  const list = (Array.isArray(images) ? images : []).filter((img) => img && img.url).slice(0, 4);
+  if (!list.length) return 0;
+  let sent = 0;
+  for (const img of list) {
+    try {
+      const res = await fetch(img.url, { signal: AbortSignal.timeout(10000), headers: { 'user-agent': UA } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const contentType = (res.headers.get('content-type') || '').split(';')[0].trim();
+      if (contentType && !contentType.startsWith('image/')) throw new Error(`not an image: ${contentType}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!buf.length) throw new Error('empty image');
+      await sock.sendMessage(jid, { image: buf, mimetype: contentType || 'image/jpeg', caption: img.caption || undefined });
+      sent++;
+    } catch (err) {
+      log(`photo send failed for ${senderKey} (${img.url}):`, err?.message || err);
+    }
+    await sleep(900);
+  }
+  log(`sent ${sent} photos to ${senderKey}`);
+  return sent;
+}
+
 async function getConciergeReply({ phone, text, id, session }) {
   try {
-    const reply = await askWhatsAppConcierge({ phone, text, id });
-    if (reply) return { reply, via: 'whatsapp-concierge' };
+    const got = await askWhatsAppConcierge({ phone, text, id });
+    const reply = typeof got === 'string' ? got : String(got?.reply || '');
+    if (reply) return { reply, images: Array.isArray(got?.images) ? got.images : [], via: 'whatsapp-concierge' };
     log('WhatsApp concierge returned empty reply, falling back to /api/assistant');
   } catch (err) {
     log('WhatsApp concierge error, falling back to /api/assistant:', err?.message || err);
@@ -547,6 +583,7 @@ async function answerBurst(burst) {
 
     let reply = '';
     let via = '';
+    let outImages = [];
     if (text) {
       pushHistory(session, 'user', text);
       const phone = session.phone || '';
@@ -554,6 +591,7 @@ async function answerBurst(burst) {
       const out = await getConciergeReply({ phone: serverPhone, text, id: `bridge-${items[items.length - 1].id}`, session });
       reply = out.reply;
       via = out.via;
+      outImages = Array.isArray(out.images) ? out.images : [];
     } else if (voiceFailed) {
       reply = 'Recibí su nota de voz, pero no pude transcribirla en este momento. Con mucho gusto le ayudo si me escribe el destino, las fechas y cuántas personas viajan. Quedo atento a cualquier otra consulta.';
       via = 'local-fallback';
@@ -581,13 +619,16 @@ async function answerBurst(burst) {
     try {
       await sendSock.sendMessage(jid, { text: reply, linkPreview: null }, { quoted: undefined });
     } catch (sendErr) {
-      pendingReplies.set(senderKey, { jid, senderKey, reply, text, via, at: Date.now() });
+      pendingReplies.set(senderKey, { jid, senderKey, reply, text, via, images: outImages, at: Date.now() });
       savePendingReplies();
       log(`send failed for ${senderKey} (${sendErr?.message || sendErr}); reply kept as pending: in="${String(text).slice(0, 120).replace(/\n/g, ' | ')}"`);
       return;
     }
     pushHistory(session, 'assistant', reply);
     saveSessions();
+    if (Array.isArray(outImages) && outImages.length) {
+      await sendPropertyPhotos((currentSock && linkOpen) ? currentSock : sock, jid, outImages, senderKey);
+    }
     log(`replied to ${senderKey} via ${via} (typing pause ${pause} ms): in="${String(text).slice(0, 80).replace(/\n/g, ' | ')}" out="${reply.slice(0, 100)}"`);
   } catch (err) {
     log(`failed to answer ${senderKey}:`, err?.message || err);
@@ -614,6 +655,7 @@ async function deliverPendingReplies(sock) {
       const session = (sessions[key] ||= { phone: key, jid: p.jid, name: '', history: [], locale: 'es' });
       pushHistory(session, 'assistant', p.reply);
       saveSessions();
+      if (Array.isArray(p.images) && p.images.length) await sendPropertyPhotos(sock, p.jid, p.images, key);
       pendingReplies.delete(key);
       log(`PENDING REPLY SENT to ${key} via ${p.via || '?'}: in="${String(p.text || '').slice(0, 80).replace(/\n/g, ' | ')}" out="${p.reply.slice(0, 100)}"`);
     } catch (err) {
