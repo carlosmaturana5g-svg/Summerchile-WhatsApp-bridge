@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: summerchile-whatsapp-cloud
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: false
+    envVars:
+      - key: STATE_SYNC_URL
+        sync: false
+      - key: STATE_SYNC_SECRET
+        sync: false
+      - key: TRANSCRIBE_URL
+        sync: false

@@ -1,0 +1,18 @@
+{
+  "name": "summerchile-whatsapp-cloud",
+  "version": "1.0.0",
+  "description": "SummerChile.cl WhatsApp bridge, 24/7 cloud-ready (Render) with remote state backup",
+  "type": "module",
+  "main": "index.mjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.3.0",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  }
+}

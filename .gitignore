@@ -1,0 +1,13 @@
+node_modules/
+auth_state/
+*.log
+sessions.json
+processed.json
+status.json
+qr.png
+voice-notes/
+.env
+auth_info/
+pending-replies.json
+*.bak*
+index.mjs.*
