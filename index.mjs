@@ -67,6 +67,10 @@ let syncTimer = null;
 let syncInFlight = null;
 let syncDirty = false;
 let restoredRegistered = false;
+let remoteStateRestoreDone = false;
+let ownPhoneSessionReset = false;
+const OUTBOUND_SYNC_DEBOUNCE_MS = 4000;
+let outboundSyncTimer = null;
 
 function listFilesRecursive(dir, base = dir) {
   const out = [];
@@ -207,6 +211,36 @@ async function restoreRemoteState() {
   log('state restore FAILED; remote backups are paused for this run to avoid overwriting the saved pairing');
 }
 
+// One-time delete of the stale own-phone Signal session. The marker lives in auth_state
+// so the cloud backup keeps later restarts from deleting the rebuilt session.
+function resetOwnPhoneSessionOnce() {
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
+  const marker = path.join(AUTH_DIR, '.own-phone-session-reset-v1');
+  if (fs.existsSync(marker)) return;
+  for (const name of ['session-48456542461997_1.0.json', 'session-48456542461997_1.0.json.bak']) {
+    const file = path.join(AUTH_DIR, name);
+    try {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    } catch (err) {
+      log('[fix] could not remove', name, err?.message || err);
+    }
+  }
+  fs.writeFileSync(marker, new Date().toISOString());
+  ownPhoneSessionReset = true;
+  log('[fix] cleared stale own-phone Signal session (48456542461997_1.0) so iPhone echo bubbles re-sync cleanly');
+}
+
+function scheduleOutboundStateSync(reason = 'outbound') {
+  if (!STATE_SYNC_ENABLED || !syncAllowed || stopped) return;
+  syncDirty = true;
+  if (outboundSyncTimer) clearTimeout(outboundSyncTimer);
+  outboundSyncTimer = setTimeout(() => {
+    outboundSyncTimer = null;
+    syncStateNow(reason).catch((err) => log('state sync error:', err?.message || err));
+  }, OUTBOUND_SYNC_DEBOUNCE_MS);
+  outboundSyncTimer.unref?.();
+}
+
 function scheduleStateSync(reason) {
   if (!STATE_SYNC_ENABLED || !syncAllowed || stopped) return;
   syncDirty = true;
@@ -299,13 +333,40 @@ function startHealthServer() {
 
 // ---------- persistence ----------
 // Loaded after the remote state restore (see boot()), so these are filled in loadPersistedState().
-let sessions = {}; // { [senderKey]: { phone, name, locale, history: [{role, content, at}] } }
+let sessions = {}; // { [senderKey]: { phone, name, locale, history, humanPausedUntil? } }
+let pausedChats = {}; // { [jid|phone|senderKey]: epoch ms }
 let processed = new Set();
+const sentByBotIds = new Set();
+const outboundInFlightJids = new Set();
+const SENT_BY_BOT_MAX = 1000;
+const HUMAN_PAUSE_MS = 24 * 60 * 60 * 1000;
+const LEAD_PAUSE_UNTIL = Date.parse('2026-12-30T03:00:00Z');
+const LEAD_PAUSE_IDS = new Set(['56996911174', '83628130316301']);
+
 function loadPersistedState() {
-  sessions = readJson(SESSIONS_FILE, {});
+  const raw = readJson(SESSIONS_FILE, {});
+  const storedPauses = raw && raw.pausedChats && typeof raw.pausedChats === 'object' && !Array.isArray(raw.pausedChats)
+    ? raw.pausedChats
+    : {};
+  sessions = raw && typeof raw === 'object' ? { ...raw } : {};
+  delete sessions.pausedChats;
+  pausedChats = { ...storedPauses };
+  const now = Date.now();
+  for (const [key, until] of Object.entries(pausedChats)) {
+    if (!(Number(until) > now)) delete pausedChats[key];
+  }
+  for (const [key, sess] of Object.entries(sessions)) {
+    if (!sess || typeof sess !== 'object') continue;
+    const until = Number(sess.humanPausedUntil || 0);
+    if (until > now) pausedChats[key] = Math.max(Number(pausedChats[key] || 0), until);
+    else if (sess.humanPausedUntil) delete sess.humanPausedUntil;
+  }
   processed = new Set(readJson(PROCESSED_FILE, []));
 }
-function saveSessions() { writeJsonAtomic(SESSIONS_FILE, sessions); scheduleStateSync('sessions'); }
+function saveSessions() {
+  writeJsonAtomic(SESSIONS_FILE, { ...sessions, pausedChats });
+  scheduleStateSync('sessions');
+}
 function saveProcessed() { writeJsonAtomic(PROCESSED_FILE, [...processed].slice(-2000)); scheduleStateSync('processed'); }
 function rememberProcessed(id) {
   processed.add(id);
@@ -315,6 +376,106 @@ function rememberProcessed(id) {
     keep.forEach((k) => processed.add(k));
   }
   saveProcessed();
+}
+
+function rememberSentByBot(id) {
+  if (!id) return;
+  sentByBotIds.add(id);
+  while (sentByBotIds.size > SENT_BY_BOT_MAX) sentByBotIds.delete(sentByBotIds.values().next().value);
+}
+
+async function sendBotMessage(sock, jid, content, options) {
+  outboundInFlightJids.add(jid);
+  try {
+    const sent = await sock.sendMessage(jid, content, options);
+    if (sent?.key?.id) rememberSentByBot(sent.key.id);
+    scheduleOutboundStateSync('outbound');
+    return sent;
+  } finally {
+    outboundInFlightJids.delete(jid);
+  }
+}
+
+function idVariants(value) {
+  if (!value) return [];
+  const raw = String(value).trim();
+  if (!raw) return [];
+  const user = raw.split('@')[0].split(':')[0];
+  const digits = user.replace(/\D/g, '');
+  return [...new Set([raw, user, digits].filter(Boolean))];
+}
+
+function envPausedIds() {
+  return new Set(
+    String(process.env.PAUSED_PHONES || '')
+      .split(',')
+      .flatMap((part) => idVariants(part)),
+  );
+}
+
+function isChatPaused({ remoteJid, remoteJidAlt, senderKey, phone }) {
+  const now = Date.now();
+  const variants = [remoteJid, remoteJidAlt, senderKey, phone].flatMap((value) => idVariants(value));
+  if (!variants.length) return false;
+  const wanted = new Set(variants);
+  const matches = (value) => idVariants(value).some((part) => wanted.has(part));
+  for (const [key, until] of Object.entries(pausedChats)) {
+    if (Number(until) > now && matches(key)) return true;
+  }
+  for (const [key, sess] of Object.entries(sessions)) {
+    if (!sess || typeof sess !== 'object') continue;
+    if (!(Number(sess.humanPausedUntil || 0) > now)) continue;
+    if (matches(key) || matches(sess.phone) || matches(sess.jid)) return true;
+  }
+  if (now < LEAD_PAUSE_UNTIL && variants.some((key) => LEAD_PAUSE_IDS.has(key))) return true;
+  const envIds = envPausedIds();
+  return variants.some((key) => envIds.has(key));
+}
+
+function messageHasRealContent(msg) {
+  const content = normalizeMessageContent(msg?.message);
+  if (!content) return false;
+  if (content.protocolMessage || content.reactionMessage || content.senderKeyDistributionMessage || content.pollUpdateMessage) return false;
+  const text = extractText(content);
+  const hasMedia = Boolean(
+    content.audioMessage || content.imageMessage || content.videoMessage || content.documentMessage
+    || content.stickerMessage || content.locationMessage || content.contactMessage,
+  );
+  return Boolean(text || hasMedia);
+}
+
+function noteHumanTakeover(msg) {
+  const remoteJid = msg.key?.remoteJid || '';
+  const remoteJidAlt = msg.key?.remoteJidAlt || '';
+  const phone = senderPhone(msg);
+  const senderKey = phone || remoteJid;
+  const until = Date.now() + HUMAN_PAUSE_MS;
+  const keys = [...new Set([remoteJid, remoteJidAlt, senderKey, phone].filter(Boolean))];
+  for (const key of keys) pausedChats[key] = until;
+  const session = (sessions[senderKey] ||= { phone: phone || null, jid: remoteJid, name: msg.pushName || '', history: [], locale: 'es' });
+  session.humanPausedUntil = until;
+  if (phone) session.phone = phone;
+  if (remoteJid) session.jid = remoteJid;
+  for (const [key, sess] of Object.entries(sessions)) {
+    if (!sess || typeof sess !== 'object') continue;
+    const sessPhone = sess.phone || '';
+    const sessJid = sess.jid || '';
+    if (keys.includes(key) || (phone && sessPhone === phone) || (remoteJid && sessJid === remoteJid) || (remoteJidAlt && sessJid === remoteJidAlt)) {
+      sess.humanPausedUntil = until;
+    }
+  }
+  saveSessions();
+  log(`[takeover] manual owner reply in ${remoteJid}; bot paused for 24h`);
+}
+
+function handleOwnerFromMe(msg, source) {
+  const jid = msg.key?.remoteJid || '';
+  const alt = msg.key?.remoteJidAlt || '';
+  const skip = (reason) => { if (source === 'append') log(`append message from ${jid || 'unknown'} skipped: ${reason}`); };
+  const botEcho = (msg.key?.id && sentByBotIds.has(msg.key.id)) || outboundInFlightJids.has(jid) || (alt && outboundInFlightJids.has(alt));
+  if (botEcho) { skip('fromMe:bot'); return; }
+  if (!messageHasRealContent(msg)) { skip('fromMe'); return; }
+  noteHumanTakeover(msg);
 }
 
 // ---------- SummerChile.cl concierge ----------
@@ -399,7 +560,7 @@ async function sendPropertyPhotos(sock, jid, images, senderKey) {
       if (contentType && !contentType.startsWith('image/')) throw new Error(`not an image: ${contentType}`);
       const buf = Buffer.from(await res.arrayBuffer());
       if (!buf.length) throw new Error('empty image');
-      await sock.sendMessage(jid, { image: buf, mimetype: contentType || 'image/jpeg', caption: img.caption || undefined });
+      await sendBotMessage(sock, jid, { image: buf, mimetype: contentType || 'image/jpeg', caption: img.caption || undefined });
       sent++;
     } catch (err) {
       log(`photo send failed for ${senderKey} (${img.url}):`, err?.message || err);
@@ -537,11 +698,12 @@ function bufferBurst(item) {
   const key = item.senderKey;
   let burst = bursts.get(key);
   if (!burst) {
-    burst = { sock: item.sock, jid: item.jid, senderKey: key, session: item.session, items: [], firstAt: Date.now(), timer: null };
+    burst = { sock: item.sock, jid: item.jid, remoteJidAlt: item.remoteJidAlt || '', senderKey: key, session: item.session, items: [], firstAt: Date.now(), timer: null };
     bursts.set(key, burst);
   }
   burst.sock = item.sock;
   burst.jid = item.jid;
+  burst.remoteJidAlt = item.remoteJidAlt || burst.remoteJidAlt || '';
   burst.session = item.session;
   burst.items.push(item);
   if (burst.timer) clearTimeout(burst.timer);
@@ -563,7 +725,12 @@ async function answerBurst(burst) {
   const sock = (currentSock && linkOpen) ? currentSock : burst.sock;
   const { jid, senderKey, session } = burst;
   const items = burst.items;
+  const pausedIds = () => isChatPaused({ remoteJid: jid, remoteJidAlt: burst.remoteJidAlt || '', senderKey, phone: session?.phone || '' });
   try {
+    if (pausedIds()) {
+      log(`[takeover] skipping auto-reply for ${senderKey || jid} (human takeover active)`);
+      return;
+    }
     if (tooFast(senderKey)) { log(`rate limit: skipping burst from ${senderKey}`); return; }
     const texts = [];
     let mediaOnly = false;
@@ -616,8 +783,12 @@ async function answerBurst(burst) {
     await sock.sendPresenceUpdate('paused', jid).catch(() => {});
     const sendSock = (currentSock && linkOpen) ? currentSock : sock;
     saveSessions();
+    if (pausedIds()) {
+      log(`[takeover] skipping auto-reply for ${senderKey || jid} (human takeover active)`);
+      return;
+    }
     try {
-      await sendSock.sendMessage(jid, { text: reply, linkPreview: null }, { quoted: undefined });
+      await sendBotMessage(sendSock, jid, { text: reply, linkPreview: null }, { quoted: undefined });
     } catch (sendErr) {
       pendingReplies.set(senderKey, { jid, senderKey, reply, text, via, images: outImages, at: Date.now() });
       savePendingReplies();
@@ -633,7 +804,7 @@ async function answerBurst(burst) {
   } catch (err) {
     log(`failed to answer ${senderKey}:`, err?.message || err);
     try {
-      await sock.sendMessage(jid, { text: 'Disculpe, tuvimos un inconveniente momentáneo. Por favor, vuelva a enviar su mensaje en unos instantes. Quedo atento.', linkPreview: null });
+      if (!pausedIds()) await sendBotMessage(sock, jid, { text: 'Disculpe, tuvimos un inconveniente momentáneo. Por favor, vuelva a enviar su mensaje en unos instantes. Quedo atento.', linkPreview: null });
     } catch {}
   } finally {
     await sock.sendPresenceUpdate('paused', jid).catch(() => {});
@@ -649,9 +820,13 @@ async function deliverPendingReplies(sock) {
   for (const [key, p] of [...pendingReplies]) {
     if (!p || Date.now() - p.at > 12 * 60 * 60 * 1000) { pendingReplies.delete(key); continue; }
     if (bursts.has(key)) { pendingReplies.delete(key); continue; }
+    if (isChatPaused({ remoteJid: p.jid, remoteJidAlt: '', senderKey: key, phone: sessions[key]?.phone || '' })) {
+      log(`[takeover] skipping auto-reply for ${key || p.jid} (human takeover active)`);
+      continue;
+    }
     try {
       await sleep(1500);
-      await sock.sendMessage(p.jid, { text: p.reply, linkPreview: null });
+      await sendBotMessage(sock, p.jid, { text: p.reply, linkPreview: null });
       const session = (sessions[key] ||= { phone: key, jid: p.jid, name: '', history: [], locale: 'es' });
       pushHistory(session, 'assistant', p.reply);
       saveSessions();
@@ -678,7 +853,7 @@ async function onMessage(sock, msg, source = 'notify') {
   const isSelfChat = jid === `${PHONE}@s.whatsapp.net` || (ownLid && jid === ownLid);
   let selfTestOverride = null;
   if (msg.key?.fromMe) {
-    if (!isSelfChat) { skip('fromMe'); return; }
+    if (!isSelfChat) { handleOwnerFromMe(msg, source); return; }
     const rawContent = normalizeMessageContent(msg.message);
     const rawText = extractText(rawContent);
     if (!/^!test\s+/i.test(rawText)) { skip('fromMe self chat without !test'); return; }
@@ -700,6 +875,10 @@ async function onMessage(sock, msg, source = 'notify') {
   const session = (sessions[senderKey] ||= { phone: phone || null, jid, name: msg.pushName || '', history: [], locale: 'es' });
   if (msg.pushName) session.name = msg.pushName;
   if (phone) session.phone = phone;
+  if (isChatPaused({ remoteJid: jid, remoteJidAlt: msg.key?.remoteJidAlt || '', senderKey, phone })) {
+    log(`[takeover] skipping auto-reply for ${senderKey || jid} (human takeover active)`);
+    return;
+  }
 
   let text = selfTestOverride !== null ? selfTestOverride : extractText(content);
   const isVoice = Boolean(content.audioMessage);
@@ -728,7 +907,7 @@ async function onMessage(sock, msg, source = 'notify') {
   }
   if (source === 'append') log(`append message from ${senderKey} accepted: "${String(text).slice(0, 80)}"`);
   if (pendingReplies.has(senderKey)) { pendingReplies.delete(senderKey); savePendingReplies(); }
-  bufferBurst({ sock, jid, id, senderKey, session, text, isVoice, isOtherMedia, transcriptFailed });
+  bufferBurst({ sock, jid, remoteJidAlt: msg.key?.remoteJidAlt || '', id, senderKey, session, text, isVoice, isOtherMedia, transcriptFailed });
 }
 
 // ---------- connection ----------
@@ -869,6 +1048,7 @@ function formatCode(code) {
 async function start() {
   const mySeq = ++startSeq;
   markAwaitingOpen();
+  if (remoteStateRestoreDone) resetOwnPhoneSessionOnce();
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   if (mySeq !== startSeq || stopped) return;
   sessionRegistered = Boolean(state.creds.registered);
@@ -942,6 +1122,16 @@ async function start() {
       if (pairingTimer) clearTimeout(pairingTimer);
       writeStatus({ status: 'connected', pairingCode: null, me: sock.user || null, phone: '+' + PHONE });
       log(`CONNECTED as ${sock.user?.id || '?'} (${sock.user?.name || ''}). Listening for customer messages.`);
+      if (ownPhoneSessionReset) {
+        ownPhoneSessionReset = false;
+        Promise.resolve()
+          .then(() => sock.assertSessions(['48456542461997:0@lid'], true))
+          .catch((err) => log('[fix] assertSessions own phone warn:', err?.message || err))
+          .finally(() => {
+            syncDirty = true;
+            syncStateNow('own-phone-session-reset', { force: true }).catch((err) => log('state sync error:', err?.message || err));
+          });
+      }
       deliverPendingReplies(sock).catch((err) => log('pending reply delivery error:', err?.message || err));
       const selfTestFile = path.join(DIR, 'send-self-test.txt');
       if (fs.existsSync(selfTestFile)) {
@@ -952,7 +1142,7 @@ async function start() {
             const testSession = { phone: '56900000099', jid: `${PHONE}@s.whatsapp.net`, name: 'Test', history: [], locale: 'es' };
             const out = await getConciergeReply({ phone: '56900000099', text: testPrompt, id: `selftest-${Date.now()}`, session: testSession });
             const msgText = `[Prueba en vivo SummerChile.cl]\nPregunta: "${testPrompt}"\n\n${out.reply}`;
-            await sock.sendMessage(`${PHONE}@s.whatsapp.net`, { text: msgText });
+            await sendBotMessage(sock, `${PHONE}@s.whatsapp.net`, { text: msgText });
             log(`SELF-TEST SENT to +${PHONE} via ${out.via}: ${out.reply.slice(0, 140)}`);
           }
         } catch (err) {
@@ -990,11 +1180,24 @@ async function start() {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify' && type !== 'append') return;
     for (const msg of messages) {
+      const jid = msg.key?.remoteJid || '';
+      const ownLid = sock.user?.lid ? sock.user.lid.split(':')[0] + '@lid' : '';
+      const isSelfChat = jid === `${PHONE}@s.whatsapp.net` || (ownLid && jid === ownLid);
       if (type === 'append') {
         const tsSec = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
         const ageSec = Date.now() / 1000 - tsSec;
-        if (!(tsSec > 0 && ageSec <= 180) || msg.key?.fromMe) continue;
-        log(`processing recent append message from ${msg.key?.remoteJid || 'unknown'} (age ${Math.round(ageSec)}s)`);
+        if (!(tsSec > 0 && ageSec <= 180)) continue;
+      }
+      // Live owner replies arrive as notify. Append replays recent bot echoes after restart
+      // and must not pause those chats for 24h.
+      if (type === 'notify' && msg.key?.fromMe && !isSelfChat) {
+        handleOwnerFromMe(msg, type);
+        continue;
+      }
+      if (type === 'append') {
+        if (msg.key?.fromMe) continue;
+        const tsSec = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
+        log(`processing recent append message from ${jid || 'unknown'} (age ${Math.round(Date.now() / 1000 - tsSec)}s)`);
       }
       onMessage(sock, msg, type).catch((err) => log('message handler error:', err?.message || err));
     }
@@ -1009,6 +1212,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   log(signal + ' received, saving state before exit');
   if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+  if (outboundSyncTimer) { clearTimeout(outboundSyncTimer); outboundSyncTimer = null; }
   syncDirty = true;
   try {
     await Promise.race([
@@ -1030,6 +1234,8 @@ process.on('SIGINT', () => { shutdown('SIGINT'); });
 async function boot() {
   startHealthServer();
   await restoreRemoteState();
+  remoteStateRestoreDone = true;
+  resetOwnPhoneSessionOnce();
   loadPersistedState();
   log(`SummerChile WhatsApp bridge starting (pid ${process.pid}, data dir ${DIR})`);
   start().catch((err) => {
