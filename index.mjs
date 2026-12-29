@@ -324,6 +324,14 @@ function startHealthServer() {
       res.end(req.method === 'HEAD' ? undefined : body);
       return;
     }
+    if (req.method === 'POST' && url === '/no-followup') {
+      handleNoFollowupRequest(req, res).catch((err) => {
+        log('[no-followup] endpoint error:', err?.message || err);
+        if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'failed' });
+        else res.end();
+      });
+      return;
+    }
     if (req.method === 'POST' && url === '/send') {
       handleSendRequest(req, res).catch((err) => {
         log('[send] endpoint error:', err?.message || err);
@@ -421,6 +429,39 @@ async function handleSendRequest(req, res) {
   return sendJson(res, 200, { ok: true, id: sent?.key?.id || null });
 }
 
+// POST /no-followup { phones: ["56912345678", ...] } with header x-wa-sync-secret.
+// Adds the numbers to the persisted noFollowup list and cancels any pending automatic follow-up for them.
+async function handleNoFollowupRequest(req, res) {
+  const header = req.headers['x-wa-sync-secret'];
+  const provided = Array.isArray(header) ? header[0] : header;
+  if (!secretMatches(provided)) return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+  let body;
+  try { body = JSON.parse(await readRequestBody(req)); } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json' }); }
+  const phones = (Array.isArray(body?.phones) ? body.phones : [body?.phone]).map((p) => String(p || '').replace(/\D/g, '')).filter((p) => p.length >= 8);
+  if (!phones.length) return sendJson(res, 400, { ok: false, error: 'phones_required' });
+  const list = noFollowupList();
+  const store = followupStore();
+  const cancelled = [];
+  for (const phone of phones) {
+    list[phone] = { at: new Date().toISOString(), reason: typeof body?.reason === 'string' ? body.reason.slice(0, 200) : '' };
+    const wanted = new Set(idVariants(phone));
+    for (const [senderKey, item] of Object.entries(store)) {
+      if (!item || typeof item !== 'object') continue;
+      const sess = sessions[senderKey] || {};
+      const variants = [senderKey, sess.phone, sess.jid, item.pending?.jid].filter(Boolean).flatMap((v) => idVariants(v));
+      if (!variants.some((v) => wanted.has(v))) continue;
+      if (item.pending) {
+        item.sentKeys = [...(item.sentKeys || []), item.pending.key];
+        delete item.pending;
+        cancelled.push(senderKey);
+      }
+    }
+  }
+  saveSessions();
+  log('[no-followup] added ' + phones.join(',') + (cancelled.length ? '; cancelled pending for ' + cancelled.join(',') : ''));
+  return sendJson(res, 200, { ok: true, added: phones, cancelled });
+}
+
 // ---------- persistence ----------
 // Loaded after the remote state restore (see boot()), so these are filled in loadPersistedState().
 let sessions = {}; // { [senderKey]: { phone, name, locale, history, humanPausedUntil? } }
@@ -452,6 +493,21 @@ function loadPersistedState() {
     else if (sess.humanPausedUntil) delete sess.humanPausedUntil;
   }
   processed = new Set(readJson(PROCESSED_FILE, []));
+  prunePendingFollowUps("restart");
+}
+
+// After loading state (disk or remote backup), drop pending automatic follow-ups that must not be sent.
+function prunePendingFollowUps(why) {
+  const store = sessions[FOLLOWUPS_KEY];
+  if (!store || typeof store !== "object") return;
+  for (const [senderKey, item] of Object.entries(store)) {
+    if (!item || !item.pending) continue;
+    const blocked = followUpBlockReason(senderKey, item.pending);
+    if (!blocked) continue;
+    item.sentKeys = [...(item.sentKeys || []), item.pending.key];
+    delete item.pending;
+    log("[followup] dropped pending after " + why + " for " + senderKey + ": " + blocked);
+  }
 }
 function saveSessions() {
   writeJsonAtomic(SESSIONS_FILE, { ...sessions, pausedChats });
@@ -855,7 +911,48 @@ function quoteKeyFromReply(reply) {
 }
 
 function guestDeclined(text) {
-  return /\b(no me sirve|no nos sirve|no gracias|muy caro|ya reserv[eé]|no estoy interesad)/i.test(String(text || ""));
+  return /\b(no me sirve|no nos sirve|no,? gracias|gracias,? no|muy caro|ya reserv[eé]|ya reservamos|ya agend[eé]|ya agendamos|ya arrend[eé]|ya arrendamos|no estoy interesad|por el momento no|por ahora no|no voy a reservar|no vamos a reservar)/i.test(String(text || ""));
+}
+
+// Guest asks for a phone call or to talk with a person: a human follows up, not the automatic message.
+function guestWantsHuman(text) {
+  return /(que me llame|ll[aá]mame|ll[aá]meme|ll[aá]menme|me (pueden|puede|podr[ií]an) llamar|quiero (una )?llamada|prefiero (una )?llamada|hablar con (una persona|un asesor|una asesora|alguien|un humano|un ejecutivo|una ejecutiva)|atenci[oó]n humana)/i.test(String(text || ""));
+}
+
+// Numbers that must never get the automatic follow-up. Persisted in sessions.json under "__noFollowup".
+const NO_FOLLOWUP_KEY = "__noFollowup";
+function noFollowupList() {
+  if (!sessions[NO_FOLLOWUP_KEY] || typeof sessions[NO_FOLLOWUP_KEY] !== "object" || Array.isArray(sessions[NO_FOLLOWUP_KEY])) sessions[NO_FOLLOWUP_KEY] = {};
+  return sessions[NO_FOLLOWUP_KEY];
+}
+function isNoFollowup(senderKey, session) {
+  const list = noFollowupList();
+  const keys = [senderKey, session?.phone, session?.jid].filter(Boolean).flatMap((v) => idVariants(v));
+  for (const stored of Object.keys(list)) {
+    const variants = idVariants(stored);
+    if (keys.some((k) => variants.includes(k))) return true;
+  }
+  return false;
+}
+// Reason to drop a pending follow-up, or "" if it may be sent.
+function followUpBlockReason(senderKey, pending) {
+  if (senderKey === NO_FOLLOWUP_KEY) return "clave interna";
+  const session = sessions[senderKey] || {};
+  if (isNoFollowup(senderKey, session)) return "número en lista noFollowup";
+  const history = Array.isArray(session.history) ? session.history : [];
+  const quotedAt = Number(pending?.quotedAt || 0);
+  for (const m of history) {
+    if (!m || m.role !== "user") continue;
+    const t = String(m.content || "");
+    if (guestDeclined(t)) return "el huésped declinó: " + t.slice(0, 60);
+    if (guestWantsHuman(t)) return "el huésped pidió llamada o hablar con una persona: " + t.slice(0, 60);
+    const at = Date.parse(m.at || "");
+    if (quotedAt && Number.isFinite(at) && at > quotedAt) return "el huésped escribió después de la cotización";
+  }
+  // If the last message in the chat is from the guest, the bot has not answered yet or the guest is active.
+  const last = history[history.length - 1];
+  if (last && last.role === "user") return "el último mensaje es del huésped";
+  return "";
 }
 
 function buildFollowUpText(name, reply) {
@@ -876,6 +973,10 @@ function noteQuoteForFollowUp(senderKey, jid, session, reply, guestText) {
   const key = quoteKeyFromReply(reply);
   const store = followupStore();
   const prev = store[senderKey] || { sentKeys: [] };
+  if (isNoFollowup(senderKey, session) || guestWantsHuman(guestText) || followUpBlockReason(senderKey, { quotedAt: Date.now() })) {
+    if (prev.pending) { delete prev.pending; store[senderKey] = prev; saveSessions(); }
+    return;
+  }
   if (guestDeclined(guestText)) {
     if (prev.pending) { delete prev.pending; store[senderKey] = prev; saveSessions(); }
     return;
@@ -914,6 +1015,13 @@ async function runDueFollowUps() {
       continue;
     }
     const session = sessions[senderKey] || {};
+    const blocked = followUpBlockReason(senderKey, pending);
+    if (blocked) {
+      log("[followup] cancelled for " + senderKey + ": " + blocked);
+      item.sentKeys = [...(item.sentKeys || []), pending.key];
+      delete item.pending;
+      continue;
+    }
     if (isChatPaused({ remoteJid: pending.jid, remoteJidAlt: "", senderKey, phone: session.phone || "" })) {
       log("[followup] skipped, human takeover active for " + senderKey);
       item.sentKeys = [...(item.sentKeys || []), pending.key];
