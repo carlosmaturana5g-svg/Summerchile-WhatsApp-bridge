@@ -1,0 +1,11 @@
+node_modules
+auth_state
+*.log
+sessions.json
+processed.json
+status.json
+qr.png
+.git
+.env
+auth_info
+pending-replies.json
