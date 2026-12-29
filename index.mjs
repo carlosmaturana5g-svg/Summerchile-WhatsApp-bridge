@@ -811,6 +811,133 @@ function flushBurst(key) {
   enqueue(key, () => answerBurst(burst)).catch((err) => log('burst error:', err?.message || err));
 }
 
+
+// ---------- GB3: quote follow-up + Carlos alert log ----------
+// GB3 follow-up helpers (pure, testable)
+const FOLLOWUP_DELAY_MS = 20 * 60 * 1000;
+
+function chileParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(date);
+  const get = (t) => Number(parts.find((p) => p.type === t)?.value);
+  return { year: get("year"), month: get("month"), day: get("day"), hour: get("hour"), minute: get("minute") };
+}
+
+function inQuietHours(date = new Date()) {
+  const h = chileParts(date).hour;
+  return h >= 23 || h < 8;
+}
+
+/** If the due time falls between 23:00 and 08:00 Chile time, move it to 08:00 Chile time. */
+function adjustForQuietHours(dueMs) {
+  const d = new Date(dueMs);
+  if (!inQuietHours(d)) return dueMs;
+  const p = chileParts(d);
+  // Search forward minute by minute up to 10h for 08:00. Cheap and DST-safe.
+  for (let add = 0; add <= 10 * 60; add++) {
+    const cand = dueMs + add * 60 * 1000;
+    const c = chileParts(new Date(cand));
+    if (c.hour === 8 && c.minute === 0) return cand;
+  }
+  return dueMs;
+}
+
+function quoteKeyFromReply(reply) {
+  const text = String(reply || "");
+  if (!/\$\s?\d/.test(text)) return "";
+  if (!/(total|noche|estad[ií]a|abono)/i.test(text)) return "";
+  const prices = [...text.matchAll(/\$\s?[\d.]{4,}/g)].map((m) => m[0].replace(/\s/g, ""));
+  const dates = [...text.matchAll(/\b\d{1,2}\s+de\s+[a-záéíóú]+|\b\d{4}-\d{2}-\d{2}\b/gi)].map((m) => m[0].toLowerCase());
+  return (dates.slice(0, 4).join(",") + "|" + prices.slice(0, 4).join(",")).slice(0, 180);
+}
+
+function guestDeclined(text) {
+  return /\b(no me sirve|no nos sirve|no gracias|muy caro|ya reserv[eé]|no estoy interesad)/i.test(String(text || ""));
+}
+
+function buildFollowUpText(name, reply) {
+  const who = name && !/^[+\d\s.]+$/.test(name) && name.length < 28 ? name.split(/\s+/)[0] : "";
+  const hello = who ? "Hola " + who + ", " : "Hola, ";
+  const total = (String(reply || "").match(/total[^$\n]{0,40}(\$\s?[\d.]+\s*(?:CLP)?)/i) || [])[1];
+  const priceBit = total ? " La cotización de " + total.trim() + " sigue disponible por ahora." : "";
+  return hello + "le escribo para saber si desea asegurar las fechas que cotizamos." + priceBit + " Las fechas no quedan garantizadas hasta recibir el abono del 50%, porque otro huésped podría reservar primero. Si desea avanzar, le confirmo los pasos por aquí mismo.";
+}
+
+const FOLLOWUPS_KEY = "__followups";
+function followupStore() {
+  if (!sessions[FOLLOWUPS_KEY] || typeof sessions[FOLLOWUPS_KEY] !== "object") sessions[FOLLOWUPS_KEY] = {};
+  return sessions[FOLLOWUPS_KEY];
+}
+function noteQuoteForFollowUp(senderKey, jid, session, reply, guestText) {
+  if (!senderKey || senderKey === FOLLOWUPS_KEY) return;
+  const key = quoteKeyFromReply(reply);
+  const store = followupStore();
+  const prev = store[senderKey] || { sentKeys: [] };
+  if (guestDeclined(guestText)) {
+    if (prev.pending) { delete prev.pending; store[senderKey] = prev; saveSessions(); }
+    return;
+  }
+  if (!key) return;
+  if ((prev.sentKeys || []).includes(key)) return;
+  const due = adjustForQuietHours(Date.now() + FOLLOWUP_DELAY_MS);
+  prev.pending = { key, due, jid, reply: String(reply || "").slice(0, 500), name: session?.name || "", quotedAt: Date.now() };
+  prev.sentKeys = prev.sentKeys || [];
+  store[senderKey] = prev;
+  saveSessions();
+  log("[followup] scheduled for " + senderKey + " at " + new Date(due).toISOString());
+}
+function cancelFollowUpOnGuestMessage(senderKey) {
+  const store = followupStore();
+  const prev = store[senderKey];
+  if (prev && prev.pending) {
+    delete prev.pending;
+    store[senderKey] = prev;
+    saveSessions();
+  }
+}
+function noteTrustAlert(senderKey, session, text) {
+  if (!/estaf|confiable|es real|desconf|fome la estafa/i.test(String(text || ""))) return;
+  log("[ALERTA CARLOS] Desconfianza o miedo a estafa. Chat +" + String(session?.phone || senderKey) + " (" + (session?.name || "sin nombre") + "). Mensaje: " + String(text || "").replace(/\s+/g, " ").slice(0, 220) + ". Ofrecer llamada breve o nota de voz de Carlos.");
+}
+async function runDueFollowUps() {
+  if (!currentSock || !linkOpen) return;
+  const store = followupStore();
+  const now = Date.now();
+  for (const [senderKey, item] of Object.entries(store)) {
+    const pending = item && item.pending;
+    if (!pending || pending.due > now) continue;
+    if (inQuietHours(new Date(now))) {
+      pending.due = adjustForQuietHours(now);
+      continue;
+    }
+    const session = sessions[senderKey] || {};
+    if (isChatPaused({ remoteJid: pending.jid, remoteJidAlt: "", senderKey, phone: session.phone || "" })) {
+      log("[followup] skipped, human takeover active for " + senderKey);
+      item.sentKeys = [...(item.sentKeys || []), pending.key];
+      delete item.pending;
+      continue;
+    }
+    if ((item.sentKeys || []).includes(pending.key)) { delete item.pending; continue; }
+    const text = buildFollowUpText(pending.name || session.name || "", pending.reply || "");
+    try {
+      await sendBotMessage(currentSock, pending.jid, { text, linkPreview: null });
+      item.sentKeys = [...(item.sentKeys || []), pending.key];
+      delete item.pending;
+      pushHistory(session, "assistant", text);
+      sessions[senderKey] = session;
+      log("[followup] sent once to " + senderKey + ": " + text.slice(0, 120));
+    } catch (err) {
+      log("[followup] send failed for " + senderKey + ": " + (err?.message || err));
+      pending.due = now + 5 * 60 * 1000;
+    }
+  }
+  saveSessions();
+}
+setInterval(() => { runDueFollowUps().catch((err) => log("[followup] loop error:", err?.message || err)); }, 60 * 1000);
+
 async function answerBurst(burst) {
   const sock = (currentSock && linkOpen) ? currentSock : burst.sock;
   const { jid, senderKey, session } = burst;
@@ -891,6 +1018,7 @@ async function answerBurst(burst) {
       await sendPropertyPhotos((currentSock && linkOpen) ? currentSock : sock, jid, outImages, senderKey);
     }
     log(`replied to ${senderKey} via ${via} (typing pause ${pause} ms): in="${String(text).slice(0, 80).replace(/\n/g, ' | ')}" out="${reply.slice(0, 100)}"`);
+    noteQuoteForFollowUp(senderKey, jid, session, reply, text);
   } catch (err) {
     log(`failed to answer ${senderKey}:`, err?.message || err);
     try {
@@ -997,6 +1125,8 @@ async function onMessage(sock, msg, source = 'notify') {
   }
   if (source === 'append') log(`append message from ${senderKey} accepted: "${String(text).slice(0, 80)}"`);
   if (pendingReplies.has(senderKey)) { pendingReplies.delete(senderKey); savePendingReplies(); }
+  cancelFollowUpOnGuestMessage(senderKey);
+  noteTrustAlert(senderKey, session, text);
   bufferBurst({ sock, jid, remoteJidAlt: msg.key?.remoteJidAlt || '', id, senderKey, session, text, isVoice, isOtherMedia, transcriptFailed });
 }
 
